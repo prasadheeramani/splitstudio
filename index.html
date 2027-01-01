@@ -108,5 +108,62 @@ function resetRecForm(){recurringEditing=null;$('recurringForm').reset();$('recD
 function renderRecurring(){$('recCount').textContent=recurring.length+' templates';$('recurringList').innerHTML=recurring.map(t=>'<div class="recurring-item '+(!t.active?'recurring-inactive':'')+'"><div><div class="recurring-title">'+safe(t.description)+' · '+money(t.amount)+'</div><div class="recurring-meta">Day '+t.day_of_month+' · '+safe(t.paid_by)+' pays · '+(t.expense_type==='personal'?safe(t.expense_owner)+' personal':'Shared 50/50')+' · '+(t.active?'Active':'Paused')+'</div><div class="recurring-meta">'+safe(t.payment_method||'Others')+'</div></div><div class="recurring-actions"><button data-rec-edit="'+t.id+'">Edit</button><button data-rec-toggle="'+t.id+'">'+(t.active?'Pause':'Resume')+'</button><button data-rec-delete="'+t.id+'">Delete</button></div></div>').join('')||'<div class="empty">No recurring expenses yet. Add rent, cook, maid or Wi-Fi.</div>'}
 $('recurringForm').addEventListener('submit',async e=>{e.preventDefault();const v=$('recExpenseType').value,p={room_key:room,owner_id:currentUser.id,description:$('recDesc').value.trim(),amount:Number($('recAmount').value),day_of_month:Number($('recDay').value),paid_by:$('recPayer').value,merchant:$('recMerchant').value,payment_method:$('recPayment').value,expense_type:v==='shared'?'shared':'personal',expense_owner:v==='shared'?null:v,active:true};if(!p.description||!Number.isFinite(p.amount)||p.amount<=0||p.day_of_month<1||p.day_of_month>31)return;const res=recurringEditing?await db.from('recurring_expenses').update(p).eq('id',recurringEditing):await db.from('recurring_expenses').insert(p);if(res.error){err('Could not save recurring expense: '+res.error.message);return}generatedMonth=null;resetRecForm();await load()});
 $('recCancel').addEventListener('click',resetRecForm);$('recurringList').addEventListener('click',async e=>{const ed=e.target.closest('[data-rec-edit]'),tg=e.target.closest('[data-rec-toggle]'),dl=e.target.closest('[data-rec-delete]');if(ed){const t=recurring.find(x=>x.id===ed.dataset.recEdit);if(!t)return;recurringEditing=t.id;$('recDesc').value=t.description;$('recAmount').value=t.amount;$('recDay').value=t.day_of_month;$('recPayer').value=t.paid_by;refreshRecPayment(t.payment_method);$('recMerchant').value=t.merchant||'Other';$('recExpenseType').value=t.expense_type==='personal'?(t.expense_owner||'Heeramani'):'shared';$('recFormTitle').textContent='Edit recurring expense';$('recSave').textContent='Save changes';$('recCancel').classList.remove('hide')}if(tg){const t=recurring.find(x=>x.id===tg.dataset.recToggle);if(!t)return;const {error}=await db.from('recurring_expenses').update({active:!t.active}).eq('id',t.id);if(error)err(error.message);else await load()}if(dl){const t=recurring.find(x=>x.id===dl.dataset.recDelete);if(!t||!confirm('Delete recurring template “'+t.description+'”? Existing expense history will be kept.'))return;const {error}=await db.from('recurring_expenses').delete().eq('id',t.id);if(error)err(error.message);else await load()}});
-refreshRecPayment();$('accountEmail').textContent=currentUser.email;$('authGate').style.display='none';$('appShell').style.display='block';await load();setInterval(load,7000);
+refreshRecPayment();
+
+let authStarting=false, authPolling=null;
+function authMessage(message,isError=false){$('authMessage').textContent=message;$('authMessage').style.color=isError?'#b33':'#6878a0';}
+async function enterApp(session){
+  if(authStarting)return;
+  authStarting=true;
+  try{
+    const user=session?.user;
+    if(!user || (user.email||'').toLowerCase()!=='hmp68239@gmail.com'){
+      await db.auth.signOut();
+      $('authGate').style.display='grid';$('appShell').style.display='none';
+      authMessage('This workspace is restricted to its configured owner email.',true);
+      return;
+    }
+    currentUser=user;
+    const {error:claimError}=await db.rpc('claim_lifeledger_legacy_data');
+    if(claimError)throw new Error('Sign-in succeeded, but private data access could not be initialized: '+claimError.message);
+    $('accountEmail').textContent=user.email;
+    $('authGate').style.display='none';$('appShell').style.display='block';
+    await load();
+    if(!authPolling)authPolling=setInterval(()=>{if(currentUser)load()},7000);
+  }catch(e){
+    currentUser=null;
+    $('authGate').style.display='grid';$('appShell').style.display='none';
+    authMessage(e.message||'Could not complete sign-in.',true);
+  }finally{authStarting=false;}
+}
+$('authForm').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const btn=$('authSubmit');btn.disabled=true;btn.textContent='Sending…';
+  authMessage('Requesting a secure sign-in email…');
+  try{
+    const {data,error}=await db.auth.signInWithOtp({
+      email:'hmp68239@gmail.com',
+      options:{emailRedirectTo:location.origin+location.pathname,shouldCreateUser:true}
+    });
+    if(error)throw error;
+    authMessage('Supabase accepted the sign-in request. Check Inbox, Spam and Promotions for the email from Supabase. If it does not arrive within a few minutes, email delivery must be enabled for this project.');
+  }catch(e){
+    authMessage('Email request failed: '+(e.message||'Unknown authentication error')+(e.status?' (HTTP '+e.status+')':''),true);
+  }finally{btn.disabled=false;btn.textContent='Send secure sign-in link';}
+});
+$('signOut').addEventListener('click',async()=>{
+  const {error}=await db.auth.signOut();
+  if(error){err('Could not sign out: '+error.message);return}
+  currentUser=null;$('appShell').style.display='none';$('authGate').style.display='grid';authMessage('You have been signed out.');
+});
+db.auth.onAuthStateChange((event,session)=>{
+  if(event==='SIGNED_IN'&&session?.user&&!currentUser) setTimeout(()=>enterApp(session),0);
+  if(event==='SIGNED_OUT'){currentUser=null;$('appShell').style.display='none';$('authGate').style.display='grid';}
+});
+(async()=>{
+  const {data,error}=await db.auth.getSession();
+  if(error){authMessage('Could not check your sign-in session: '+error.message,true);return;}
+  if(data.session)await enterApp(data.session);
+  else {$('authGate').style.display='grid';$('appShell').style.display='none';}
+})();
 </script></body></html>
